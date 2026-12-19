@@ -21,6 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { spawn } = require('child_process');
+const express = require('express');
 
 // ============================================================
 // KONFIGURASI
@@ -42,6 +43,50 @@ const FISH_API_KEY = process.env.FISH_API_KEY;
 const FISH_VOICE_ID = '2d80635fca9e4be2ad8a1909a0e07fed';
 
 const AUTH_DIR = path.join(__dirname, 'auth');
+const RENDER_PORT = process.env.PORT || 10000;
+
+// Express server buat Render + halaman pairing
+const app = express();
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+let globalSock = null;
+let pendingPairCode = null;
+let pendingPairNumber = null;
+
+app.get('/', (req, res) => {
+  res.send(`
+    <html><body style="font-family:sans-serif;padding:20px;background:#111;color:#fff">
+      <h2>Bot Alya - Render</h2>
+      <p>Status: <b>${globalSock && globalSock.user ? 'Terhubung' : 'Belum login'}</b></p>
+      <p>Nomor bot: ${globalSock && globalSock.user ? globalSock.user.id : '-'}</p>
+      <hr>
+      <h3>Pairing Code (kalau belum login)</h3>
+      <form method="POST" action="/pair">
+        <input name="number" placeholder="6285787967749" style="padding:8px;width:200px" />
+        <button type="submit" style="padding:8px 16px">Minta Pairing Code</button>
+      </form>
+      ${pendingPairCode ? `<h2 style="color:#0f0">PAIRING CODE: ${pendingPairCode}</h2>` : ''}
+      <p style="color:#888;font-size:12px">Buka WhatsApp -> Perangkat Tertaut -> Tautkan dengan nomor telepon -> masukin 8 digit di atas.</p>
+    </body></html>
+  `);
+});
+
+app.post('/pair', async (req, res) => {
+  const number = (req.body.number || '').replace(/[^0-9]/g, '');
+  if (!globalSock) return res.status(400).send('Socket belum siap, tunggu beberapa detik lalu refresh.');
+  try {
+    pendingPairNumber = number;
+    pendingPairCode = await globalSock.requestPairingCode(number);
+    res.redirect('/');
+  } catch (e) {
+    res.status(500).send('Gagal minta pairing code: ' + e.message);
+  }
+});
+
+app.listen(RENDER_PORT, () => {
+  console.log('🌐 Web server jalan di port', RENDER_PORT);
+});
 
 // Daftarin font ke canvas biar emoji & CJK muncul
 try {
@@ -568,12 +613,15 @@ async function startBot() {
     auth: state,
     printQRInTerminal: false,
     browser: ['Bot Keamanan', 'Chrome', '1.0.0'],
-    keepAliveIntervalMs: 25000,
+    keepAliveIntervalMs: 60000,
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
-    retryRequestDelayMs: 3000,
+    retryRequestDelayMs: 5000,
     markOnlineOnConnect: true,
+    syncFullHistory: false,
+    shouldSyncHistoryMessage: () => true,
   });
+  globalSock = sock;
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -582,19 +630,10 @@ async function startBot() {
 
     if (qr && !pairingRequested) {
       pairingRequested = true;
-      try {
-        const nomor = await askNumber();
-        const code = await sock.requestPairingCode(nomor);
-        console.log('\n========================================');
-        console.log(' PAIRING CODE:', code);
-        console.log('========================================');
-      } catch (e) {
-        console.error('Gagal minta pairing code:', e.message);
-        pairingRequested = false;
-      }
+      console.log('📱 QR muncul. Buka halaman web /pair buat minta pairing code.');
     }
 
-    if (connection === 'close') {
+        if (connection === 'close') {
       sockReady = false;
       const code =
         lastDisconnect?.error instanceof Boom
