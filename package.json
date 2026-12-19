@@ -1,0 +1,21 @@
+{
+  "name": "wa-security-bot",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@img/sharp-wasm32": "^0.35.6",
+    "@napi-rs/canvas": "^1.2.1",
+    "@whiskeysockets/baileys": "^7.2.4",
+    "brat-sticker": "^1.2.0",
+    "sharp": "^0.35.6",
+    "wa-sound-sticker": "^1.0.1",
+    "wa-sticker-formatter": "^5.0.0"
+  }
+}
