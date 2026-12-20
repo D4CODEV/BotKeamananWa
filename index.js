@@ -1,3 +1,4 @@
+require('dotenv').config();
 // ============================================================
 // BOT KEAMANAN WHATSAPP - index.js (REVISI FINAL v17)
 // - /saudio: WebP animasi FPS 6 + Ogg Opus (full max 35 dtk)
@@ -15,7 +16,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 const sharp = require('sharp');
-const { createCanvas, GlobalFonts } = require('@napi-rs/canvas');
+const { createCanvas, loadImage } = require('@napi-rs/canvas');
 const { Sticker, StickerTypes } = require('wa-sticker-formatter');
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +24,8 @@ const readline = require('readline');
 const { spawn } = require('child_process');
 const express = require('express');
 const yts = require('yt-search');
+const axios = require('axios');
+const cheerio = require('cheerio');
 
 // ============================================================
 // KONFIGURASI
@@ -41,7 +44,17 @@ const GROQ_MODELS = [
 ];
 
 const FISH_API_KEY = process.env.FISH_API_KEY;
-const FISH_VOICE_ID = '2d80635fca9e4be2ad8a1909a0e07fed';
+const FISH_VOICE_ID = '2d80635fca9e4be2ad8a1909a0e07fed'; // Alya
+const MASA_VOICE_ID = '180891530fd847a7914f59fb3e9396d1'; // Masachika
+
+// State per-grup buat fitur keamanan
+const groupSettings = new Map(); // groupJid -> { welcome: bool, antispam: bool }
+function getGroupSettings(jid) {
+  if (!groupSettings.has(jid)) {
+    groupSettings.set(jid, { welcome: false, antispam: false });
+  }
+  return groupSettings.get(jid);
+}
 
 const AUTH_DIR = path.join(__dirname, 'auth');
 const RENDER_PORT = process.env.PORT || 10000;
@@ -182,21 +195,33 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 // MENU
 // ============================================================
 
-const MENU_TEXT = `Semua menu bot keamanan:
--/Sticker (replay foto atau video nanti akan dibuat menjadi stiker
--/Brat (tulis sesuatu disini nanti akan menjadi stiker teks yang ber latar putih
--/.bratv (replay video, dibuat jadi stiker Brat video gaya TikTok)
--/saudio (replay video nanti akan dibuat menjadi stiker dengan ukuran 1:1 dengan ada sound yang ada di dalam video)
--/Ai (tulis disini pertanyaan dari kamu apa saja dan nanti akan dijawab oleh ai + suara Fish Audio)
--/sound (tulis teks, nanti jadi stiker suara pakai Fish Audio)
--/music (tulis judul lagu - artis, nanti muncul kartu Spotify + audio lagunya dari YouTube)
-
-KHUSUS DEVELOPER 
--/Restart bot
--/Lockchat
--/unlockchat
--/infobot
---------------`;
+const MENU_TEXT = `╭─「 *BOT KEAMANAN WHATSAPP* 」
+│
+├─「 *MENU UMUM* 」
+│ • /Sticker (replay foto/video jadi stiker 1:1)
+│ • /Brat (teks jadi stiker Brat latar putih)
+│ • /.bratv (replay video jadi stiker Brat video TikTok)
+│ • /saudio (replay video / link YouTube -> stiker audio 1:1 max 35 dtk)
+│ • /Ai (tanya AI, dijawab + suara Alya)
+│ • /sound A <teks> (stiker suara Alya / Fish Audio)
+│ • /sound M <teks> (stiker suara Masachika / Fish Audio)
+│ • /music <judul - artis> (kartu Spotify + audio YouTube)
+│ • /lyrics <judul - artis> (cari lirik lagu)
+│ • /translate <teks> (translate otomatis + suara)
+│ • /anime <judul> (cari info + poster anime)
+│ • /cuaca <kota> (cek cuaca real-time)
+│ • /pinterest <kata kunci> (cari gambar bebas di Pinterest, max 10)
+│
+├─「 *KHUSUS DEVELOPER* 」
+│ • /Restart bot
+│ • /Lockchat
+│ • /unlockchat
+│ • /welcome on/off (sambutan member baru)
+│ • /antispam on/off (anti-link & anti-spam)
+│ • /expired (cek masa aktif VPS bot)
+│ • /infobot
+│
+╰───────────────`;
 
 // ============================================================
 // UTILITAS
@@ -232,14 +257,21 @@ async function isDeveloper(sock, senderJid) {
 async function isBotAdmin(sock, groupJid) {
   try {
     const metadata = await sock.groupMetadata(groupJid);
-    const botId = sock.user.id;
+    const botId = sock.user.id; // 628xxx:7@s.whatsapp.net
     const botPn = botId.split(':')[0].split('@')[0];
+
     const p = metadata.participants.find((x) => {
-      const xNum = x.id.split(':')[0].split('@')[0];
-      return x.id === botId || xNum === botPn;
+      const xId = x.id || '';
+      const xNum = xId.split(':')[0].split('@')[0];
+      return xId === botId || xNum === botPn;
     });
-    if (!p) return false;
-    return p.admin === 'admin' || p.admin === 'superadmin';
+
+    if (!p) {
+      console.log('⚠️ Bot tidak ditemukan di daftar participant grup');
+      return false;
+    }
+    console.log('🔍 Bot participant:', p.id, '| admin:', p.admin);
+    return p.admin === 'admin' || p.admin === 'superadmin' || p.isAdmin === true;
   } catch (e) {
     console.error('isBotAdmin err:', e.message);
     return false;
@@ -456,7 +488,7 @@ async function prepareNativeSoundSticker(videoBuffer) {
 // FISH AUDIO TTS
 // ============================================================
 
-async function fishTTS(text) {
+async function fishTTS(text, voiceId = FISH_VOICE_ID) {
   const res = await fetch('https://api.fish.audio/v1/tts', {
     method: 'POST',
     headers: {
@@ -466,7 +498,7 @@ async function fishTTS(text) {
     },
     body: JSON.stringify({
       text: text,
-      reference_id: FISH_VOICE_ID,
+      reference_id: voiceId,
       format: 'opus',
       opus_bitrate: 48000,
     }),
@@ -550,16 +582,18 @@ async function makeTextSticker(text) {
 // ============================================================
 
 async function downloadLaguYt(youtubeUrl) {
-  const tmpOut = path.join(__dirname, 'music_' + Date.now() + '.ogg');
-  const tmpRaw = path.join(__dirname, 'music_raw_' + Date.now() + '.m4a');
+  const stamp = Date.now();
+  const tmpOut = path.join(__dirname, 'music_' + stamp + '.ogg');
+  const tmpBase = path.join(__dirname, 'music_raw_' + stamp);
 
-  // Download audio terbaik, konversi ke Ogg Opus mono 48kHz, max 10 menit
+  // Download audio pakai yt-dlp + JS runtime node, output ke file .opus/.ogg
   await new Promise((resolve, reject) => {
     const args = [
+      '--js-runtimes', 'node',
       '-x', '--audio-format', 'opus',
       '--audio-quality', '5',
       '--postprocessor-args', '-ac 1 -ar 48000',
-      '-o', tmpRaw,
+      '-o', tmpBase + '.%(ext)s',
       '--no-playlist',
       '--quiet', '--no-warnings',
       youtubeUrl
@@ -574,18 +608,15 @@ async function downloadLaguYt(youtubeUrl) {
     yt.on('error', reject);
   });
 
-  // yt-dlp -x outputnya nama file .opus/.ogg sesuai --audio-format
-  // cari file hasil download
-  let downloaded = tmpRaw;
-  const base = tmpRaw.replace(/\.m4a$/, '');
-  const candidates = [
-    base + '.opus', base + '.ogg', base + '.m4a', base + '.webm', tmpRaw
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) { downloaded = c; break; }
-  }
+  // Cari file hasil download yang ekstensinya .opus/.ogg/.m4a/.webm
+  const files = fs.readdirSync(__dirname)
+    .filter(f => f.startsWith('music_raw_' + stamp))
+    .map(f => path.join(__dirname, f));
 
-  if (!fs.existsSync(downloaded)) throw new Error('File audio hasil yt-dlp tidak ditemukan');
+  if (files.length === 0) throw new Error('File audio hasil yt-dlp tidak ditemukan');
+
+  // Ambil file pertama yang ada
+  const downloaded = files[0];
 
   // Convert final ke ogg opus mono 48kHz, max 600 detik
   await runFFmpegAsync([
@@ -598,9 +629,12 @@ async function downloadLaguYt(youtubeUrl) {
   ], 180000);
 
   const buf = fs.readFileSync(tmpOut);
+
+  // Bersihin file sementara
   try { fs.unlinkSync(tmpOut); } catch {}
-  try { if (fs.existsSync(downloaded)) fs.unlinkSync(downloaded); } catch {}
-  try { if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw); } catch {}
+  for (const f of files) {
+    try { fs.unlinkSync(f); } catch {}
+  }
 
   return buf;
 }
@@ -686,8 +720,270 @@ async function makeMusicCard({ title, author, duration, thumbnailUrl }) {
   ctx.fillText('♫ Bot Alya Music', 70, 70);
 
   const png = canvas.toBuffer('image/png');
-  const webp = await sharp(png).webp({ quality: 90 }).toBuffer();
-  return webp;
+  return png; // kirim PNG langsung biar WA pasti render
+}
+
+async function getLyrics(query) {
+  const parts = query.split('-').map(s => s.trim());
+  const artist = parts[1] || '';
+  const title = parts[0] || query;
+
+  // Coba lyrics.ovh dulu
+  try {
+    const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`;
+    const res = await fetch(url);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lyrics) return data.lyrics.trim();
+    }
+  } catch {}
+
+  // Fallback ke lyrist.vercel.app
+  try {
+    const url = `https://lyrist.vercel.app/api/${encodeURIComponent(title)}/${encodeURIComponent(artist || 'unknown')}`;
+    const res = await fetch(url);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lyrics) return data.lyrics.trim();
+    }
+  } catch {}
+
+  // Fallback ke API tekstowo (banyak lagu Indonesia)
+  try {
+    const url = `https://api.textyl.co/api/lyrics?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url);
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data) && data.length) {
+        return data.map(line => line.lyrics || '').filter(Boolean).join('\n');
+      }
+    }
+  } catch {}
+
+  throw new Error('Lirik tidak ditemukan (coba format: /lyrics judul - artis)');
+}
+
+async function translateText(text) {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=id&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Gagal translate');
+  const data = await res.json();
+  if (!data || !data[0]) throw new Error('Hasil translate kosong');
+  return data[0].map(item => item[0]).join('').trim();
+}
+
+async function searchAnime(query) {
+  try {
+    const url = `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=1`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Jikan gagal');
+    const data = await res.json();
+    const a = data.data?.[0];
+    if (a) {
+      return {
+        title: a.title,
+        title_english: a.title_english,
+        score: a.score,
+        episodes: a.episodes,
+        status: a.status,
+        synopsis: a.synopsis,
+        image: a.images?.jpg?.image_url || null
+      };
+    }
+  } catch (e) {
+    console.log('Jikan gagal, pakai Kitsu:', e.message);
+  }
+
+  const kUrl = `https://kitsu.io/api/edge/anime?filter[text]=${encodeURIComponent(query)}&page[limit]=1`;
+  const kRes = await fetch(kUrl, { headers: { 'Accept': 'application/vnd.api+json' } });
+  if (!kRes.ok) throw new Error('Anime tidak ditemukan');
+  const kData = await kRes.json();
+  const k = kData.data?.[0];
+  if (!k) throw new Error('Anime tidak ditemukan');
+  const attr = k.attributes;
+  return {
+    title: attr.canonicalTitle,
+    title_english: attr.titles?.en,
+    score: attr.averageRating ? Math.round(parseFloat(attr.averageRating) * 10) / 10 : null,
+    episodes: attr.episodeCount,
+    status: attr.status,
+    synopsis: attr.synopsis,
+    image: attr.posterImage?.medium || attr.posterImage?.large || null
+  };
+}
+
+async function getWeather(city) {
+  // Geocoding Open-Meteo
+  const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=id`;
+  const geoRes = await fetch(geoUrl);
+  const geoData = await geoRes.json();
+  const loc = geoData.results?.[0];
+  if (!loc) throw new Error('Kota tidak ditemukan');
+  const wUrl = `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current_weather=true`;
+  const wRes = await fetch(wUrl);
+  const wData = await wRes.json();
+  return { loc, weather: wData.current_weather };
+}
+
+async function downloadVideoFromYt(youtubeUrl, startSec = 0, maxSec = 35) {
+  const stamp = Date.now();
+  const tmpOut = path.join(__dirname, 'saudio_yt_' + stamp + '.mp4');
+
+  // Download video+audio terbaik yang muat (max 480p biar cepat)
+  await new Promise((resolve, reject) => {
+    const args = [
+      '--js-runtimes', 'node',
+      '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best',
+      '--merge-output-format', 'mp4',
+      '-o', tmpOut,
+      '--no-playlist',
+      '--quiet', '--no-warnings',
+      youtubeUrl
+    ];
+    const yt = spawn('yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    yt.stderr.on('data', d => { err += d.toString(); });
+    yt.on('close', code => {
+      if (code === 0) resolve();
+      else reject(new Error('yt-dlp gagal: ' + err.slice(-300)));
+    });
+    yt.on('error', reject);
+  });
+
+  if (!fs.existsSync(tmpOut)) throw new Error('File video hasil yt-dlp tidak ditemukan');
+  const buf = fs.readFileSync(tmpOut);
+  try { fs.unlinkSync(tmpOut); } catch {}
+  return buf;
+}
+
+async function prepareYtVideoToSoundSticker(videoBuffer, startSec = 0, maxSec = 35) {
+  const tmpIn = path.join(__dirname, 'saudio_yt_in.mp4');
+  const tmpWebp = path.join(__dirname, 'saudio_yt_anim.webp');
+  const tmpOgg = path.join(__dirname, 'saudio_yt_sound.ogg');
+
+  fs.writeFileSync(tmpIn, videoBuffer);
+  const vf = 'scale=384:384:force_original_aspect_ratio=increase,crop=384:384,fps=5';
+
+  try {
+    await runFFmpegAsync([
+      '-y', '-ss', String(startSec), '-i', tmpIn,
+      '-t', String(maxSec),
+      '-vf', vf,
+      '-vcodec', 'libwebp_anim',
+      '-lossless', '0',
+      '-compression_level', '6',
+      '-q:v', '20',
+      '-loop', '0',
+      '-an',
+      tmpWebp
+    ], 90000);
+
+    await runFFmpegAsync([
+      '-y', '-ss', String(startSec), '-i', tmpIn,
+      '-t', String(maxSec),
+      '-vn',
+      '-c:a', 'libopus',
+      '-ac', '1', '-ar', '48000', '-b:a', '32k',
+      tmpOgg
+    ], 60000);
+
+    const webpBuf = fs.readFileSync(tmpWebp);
+    const oggBuf = fs.readFileSync(tmpOgg);
+    return { webpBuf, oggBuf };
+  } finally {
+    for (const f of [tmpIn, tmpWebp, tmpOgg]) {
+      try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+    }
+  }
+}
+
+async function makeAudioStickerFromThumb(thumbUrl, oggBuf) {
+  // Ambil thumbnail, resize 512x512 cover, jadi WebP
+  const res = await fetch(thumbUrl);
+  if (!res.ok) throw new Error('Gagal ambil thumbnail');
+  const thumbBuf = Buffer.from(await res.arrayBuffer());
+
+  const webp = await sharp(thumbBuf)
+    .resize(512, 512, { fit: 'cover', position: 'centre' })
+    .webp({ quality: 85 })
+    .toBuffer();
+
+  const sticker = new Sticker(webp, {
+    pack: 'Bot Keamanan',
+    author: 'Developer',
+    type: StickerTypes.FULL,
+  });
+
+  return { webpBuf: await sticker.toBuffer(), oggBuf };
+}
+
+async function searchPinterest(query, limit = 10) {
+  return new Promise((resolve, reject) => {
+    const py = spawn('python', [path.join(__dirname, 'pin_search.py'), query, String(limit)], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let out = '';
+    let err = '';
+    py.stdout.on('data', d => { out += d.toString(); });
+    py.stderr.on('data', d => { err += d.toString(); });
+    py.on('close', code => {
+      if (code !== 0) return reject(new Error('pin_search.py gagal: ' + err.slice(-300)));
+      try {
+        const data = JSON.parse(out.trim());
+        if (!data.ok) return reject(new Error(data.error || 'gagal search pinterest'));
+        resolve(data.images || []);
+      } catch (e) {
+        reject(new Error('parse output gagal: ' + e.message));
+      }
+    });
+    py.on('error', reject);
+  });
+}
+
+async function getExpiredInfo() {
+  let expiredStr = process.env.VPS_EXPIRED || null;
+
+  // Kalau env gak ada, coba baca file .expired
+  if (!expiredStr) {
+    const f = path.join(__dirname, '.expired');
+    if (fs.existsSync(f)) {
+      expiredStr = fs.readFileSync(f, 'utf8').trim();
+    }
+  }
+
+  const startStr = process.env.VPS_START || null;
+  const now = new Date();
+
+  if (!expiredStr) {
+    return { ok: false, message: 'Tanggal expired belum diatur. Set env VPS_EXPIRED (YYYY-MM-DD) atau tulis di file .expired' };
+  }
+
+  const exp = new Date(expiredStr + 'T23:59:59');
+  if (isNaN(exp.getTime())) {
+    return { ok: false, message: 'Format tanggal salah. Gunakan YYYY-MM-DD' };
+  }
+
+  const diffMs = exp.getTime() - now.getTime();
+  const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+
+  const uptimeSec = Math.floor(process.uptime());
+  const upDays = Math.floor(uptimeSec / 86400);
+  const upHours = Math.floor((uptimeSec % 86400) / 3600);
+  const upMins = Math.floor((uptimeSec % 3600) / 60);
+
+  let warning = '';
+  if (diffDays <= 0) warning = '🚨 *VPS SUDAH EXPIRED / HARI INI!*';
+  else if (diffDays <= 3) warning = '⚠️ *Segera perpanjang VPS (sisa < 3 hari)!*';
+  else if (diffDays <= 7) warning = 'ℹ️ Sisa < 7 hari, siapin dana perpanjangan.';
+
+  return {
+    ok: true,
+    expiredStr,
+    diffDays,
+    startStr,
+    uptime: `${upDays}h ${upHours}j ${upMins}m`,
+    warning
+  };
 }
 
 async function callAI(question) {
@@ -773,7 +1069,22 @@ async function startBot() {
 
     if (qr && !pairingRequested) {
       pairingRequested = true;
-      console.log('📱 QR muncul. Buka halaman web /pair buat minta pairing code.');
+      const rl = require('readline').createInterface({ input: process.stdin, output: process.stdout });
+      const nomor = await new Promise((res) => {
+        rl.question('Masukkan nomor bot (628xxx): ', (ans) => {
+          rl.close();
+          res(ans.replace(/[^0-9]/g, ''));
+        });
+      });
+      try {
+        const code = await sock.requestPairingCode(nomor);
+        console.log('\n========================================');
+        console.log(' PAIRING CODE:', code);
+        console.log('========================================\n');
+      } catch (e) {
+        console.error('Gagal minta pairing code:', e.message);
+        pairingRequested = false;
+      }
     }
 
         if (connection === 'close') {
@@ -795,6 +1106,19 @@ async function startBot() {
     }
   });
 
+  sock.ev.on('group-participants.update', async (update) => {
+    try {
+      const { id, participants, action } = update;
+      const gs = getGroupSettings(id);
+      if (action === 'add' && gs.welcome) {
+        for (const p of participants) {
+          const num = p.split('@')[0];
+          await safeSendMessage(sock, id, { text: `👋 Selamat datang @${num}! Semoga betah di grup.` });
+        }
+      }
+    } catch (e) { console.error('welcome err:', e.message); }
+  });
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
@@ -805,6 +1129,37 @@ async function startBot() {
       const isGroup = chatJid.endsWith('@g.us');
       const senderJid = isGroup ? msg.key.participant : chatJid;
 
+      if (isGroup) {
+        const gs = getGroupSettings(chatJid);
+        if (gs.antispam) {
+          const msgTxt = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+          const hasLink = /(https?:\/\/|wa\.me|chat\.whatsapp\.com)/i.test(msgTxt);
+          if (hasLink) {
+            const adm = await isBotAdmin(sock, chatJid);
+            if (adm) {
+              try { await sock.sendMessage(chatJid, { delete: msg.key }); } catch {}
+              await safeSendMessage(sock, chatJid, { text: '🚫 Link terdeteksi! Pesan dihapus.' }, { quoted: msg });
+              continue;
+            }
+          }
+        }
+      }
+      const rawText = msg.message?.conversation ||
+        msg.message?.extendedTextMessage?.text ||
+        msg.message?.imageMessage?.caption ||
+        msg.message?.videoMessage?.caption ||
+        '';
+      const isBugMessage = /[\u0000-\u001F\u200B-\u200F\u202A-\u202E\u2060-\u206F]/.test(rawText) || rawText.length > 20000;
+      if (isBugMessage) {
+        console.log('🚨 Bug message terdeteksi dari', senderJid);
+        if (isGroup) {
+          const adm = await isBotAdmin(sock, chatJid);
+          if (adm) {
+            try { await sock.sendMessage(chatJid, { delete: msg.key }); } catch {}
+          }
+        }
+        continue;
+      }
       const text =
         msg.message?.conversation ||
         msg.message?.extendedTextMessage?.text ||
@@ -935,7 +1290,12 @@ async function startBot() {
           await safeSendMessage(sock, chatJid, { text: '⏳ Mengirim...' }, { quoted: msg });
 
           // Kirim kartu gambar
-          await safeSendMessage(sock, chatJid, { image: cardWebp, mimetype: 'image/webp' }, { quoted: msg });
+          try {
+            await safeSendMessage(sock, chatJid, { image: cardWebp, mimetype: 'image/png' }, { quoted: msg });
+          } catch (e) {
+            console.error('Kirim kartu gagal, coba dokumen:', e.message);
+            await safeSendMessage(sock, chatJid, { document: cardWebp, mimetype: 'image/png', fileName: 'spotify_card.png' }, { quoted: msg });
+          }
 
           // Kirim audio
           await safeSendMessage(sock, chatJid, {
@@ -952,10 +1312,49 @@ async function startBot() {
         continue;
       }
 
-      if (lower === '/saudio') {
+      if (lower.startsWith('/saudio')) {
+        const afterCmd = trimmed.slice(7).trim();
+
+        // ===== MODE 1: LINK YOUTUBE =====
+        if (afterCmd && /(https?:\/\/|youtu\.be|youtube\.com)/i.test(afterCmd)) {
+          const urlMatch = afterCmd.match(/(https?:\/\/[^\s]+|youtu\.be\/[^\s]+)/i);
+          const ytUrl = urlMatch ? urlMatch[0] : afterCmd;
+          const startMatch = afterCmd.match(/\s(\d+:\d+|\d+)\s*$/);
+          let startSec = 0;
+          if (startMatch) {
+            const parts = startMatch[1].split(':').map(Number);
+            startSec = parts.length === 2 ? parts[0] * 60 + parts[1] : parts[0];
+          }
+
+          try {
+            await safeSendMessage(sock, chatJid, { text: '🎧 /saudio YT: mencari info lagu...' }, { quoted: msg });
+
+            const idMatch = ytUrl.match(/(?:v=|shorts\/|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+            const videoId = idMatch ? idMatch[1] : ytUrl.split(/[=/&]/).pop();
+            const thumbUrl = 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg';
+
+            console.log('⏳ /saudio YT: download video max 35 dtk, mulai detik', startSec);
+            const videoBuf = await downloadVideoFromYt(ytUrl, startSec, 35);
+
+            console.log('⏳ /saudio YT: encode WebP animasi + Ogg Opus...');
+            const { webpBuf, oggBuf } = await prepareYtVideoToSoundSticker(videoBuf, startSec, 35);
+
+            await delay(1000);
+
+            console.log('⏳ /saudio YT: kirim stiker audio native animasi...');
+            await safeSendMessage(sock, chatJid, { sticker: webpBuf, sound: oggBuf }, { quoted: msg });
+            console.log('✅ /saudio YT animasi terkirim');
+          } catch (e) {
+            console.error('saudio yt err:', e.message);
+            await safeSendMessage(sock, chatJid, { text: 'Gagal /saudio YT: ' + e.message }, { quoted: msg });
+          }
+          continue;
+        }
+
+        // ===== MODE 2: REPLY VIDEO (FITUR LAMA) =====
         const quoted = getQuoted(msg);
         if (!quoted || !quoted.message.videoMessage) {
-          await safeSendMessage(sock, chatJid, { text: 'Balas video dengan /saudio' }, { quoted: msg });
+          await safeSendMessage(sock, chatJid, { text: 'Balas video dengan /saudio, atau kirim /saudio <link YouTube>' }, { quoted: msg });
           continue;
         }
 
@@ -981,15 +1380,131 @@ async function startBot() {
           await delay(1500);
 
           console.log('⏳ /saudio: kirim stiker audio native animasi...');
-          await safeSendMessage(sock, chatJid, {
-            sticker: webpBuf,
-            sound: oggBuf,
-          }, { quoted: msg });
+          await safeSendMessage(sock, chatJid, { sticker: webpBuf, sound: oggBuf }, { quoted: msg });
 
           console.log('✅ /saudio full animasi terkirim');
         } catch (e) {
           console.error('saudio err:', e.message);
           await safeSendMessage(sock, chatJid, { text: 'Gagal buat stiker audio: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /lyrics ----------
+      if (lower.startsWith('/lyrics ')) {
+        const q = trimmed.slice(8).trim();
+        if (!q) { await safeSendMessage(sock, chatJid, { text: 'Tulis: /lyrics judul - artis' }, { quoted: msg }); continue; }
+        try {
+          const ly = await getLyrics(q);
+          await safeSendMessage(sock, chatJid, { text: '🎤 Lirik:\n\n' + ly }, { quoted: msg });
+        } catch (e) {
+          await safeSendMessage(sock, chatJid, { text: 'Gagal cari lirik: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /translate ----------
+      if (lower.startsWith('/translate ')) {
+        let t = trimmed.slice(11).trim();
+        let voiceId = FISH_VOICE_ID;
+        const first = t.charAt(0).toUpperCase();
+        if ((first === 'A' || first === 'M') && t.charAt(1) === ' ') {
+          voiceId = first === 'M' ? MASA_VOICE_ID : FISH_VOICE_ID;
+          t = t.slice(2).trim();
+        }
+        if (!t) { await safeSendMessage(sock, chatJid, { text: 'Tulis: /translate teks' }, { quoted: msg }); continue; }
+        try {
+          const tr = await translateText(t);
+          await safeSendMessage(sock, chatJid, { text: '🌐 Terjemahan:\n' + tr }, { quoted: msg });
+          const oggBuf = await fishTTS(tr, voiceId);
+          const webpBuf = await makeTextSticker(tr);
+          await safeSendMessage(sock, chatJid, { sticker: webpBuf, sound: oggBuf });
+        } catch (e) {
+          await safeSendMessage(sock, chatJid, { text: 'Gagal translate: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /anime ----------
+      if (lower.startsWith('/anime ')) {
+        const q = trimmed.slice(7).trim();
+        if (!q) { await safeSendMessage(sock, chatJid, { text: 'Tulis: /anime judul' }, { quoted: msg }); continue; }
+        try {
+          const a = await searchAnime(q);
+          const cap = `🎬 *${a.title}* (${a.title_english || '-'})\n⭐ Score: ${a.score || '-'}\n📺 Episodes: ${a.episodes || '-'}\n📅 Status: ${a.status}\n\n📝 ${(a.synopsis || '').slice(0, 400)}...`;
+          if (a.image) {
+            await safeSendMessage(sock, chatJid, { image: { url: a.image }, caption: cap }, { quoted: msg });
+          } else {
+            await safeSendMessage(sock, chatJid, { text: cap }, { quoted: msg });
+          }
+        } catch (e) {
+          await safeSendMessage(sock, chatJid, { text: 'Gagal cari anime: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /cuaca ----------
+      if (lower.startsWith('/cuaca ')) {
+        const q = trimmed.slice(7).trim();
+        if (!q) { await safeSendMessage(sock, chatJid, { text: 'Tulis: /cuaca nama kota' }, { quoted: msg }); continue; }
+        try {
+          const { loc, weather } = await getWeather(q);
+          const txt = `🌤️ Cuaca di ${loc.name}, ${loc.country}\n🌡️ Suhu: ${weather.temperature}°C\n💨 Angin: ${weather.windspeed} km/j\n🧭 Arah: ${weather.winddirection}°`;
+          await safeSendMessage(sock, chatJid, { text: txt }, { quoted: msg });
+        } catch (e) {
+          await safeSendMessage(sock, chatJid, { text: 'Gagal cek cuaca: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /welcome & /antispam (developer/admin) ----------
+      if (lower === '/welcome on' || lower === '/welcome off') {
+        if (!isGroup) { await safeSendMessage(sock, chatJid, { text: 'Hanya untuk grup.' }, { quoted: msg }); continue; }
+        const dev = await isDeveloper(sock, senderJid);
+        if (!dev) { await safeSendMessage(sock, chatJid, { text: 'Khusus developer.' }, { quoted: msg }); continue; }
+        const gs = getGroupSettings(chatJid);
+        gs.welcome = lower.endsWith('on');
+        await safeSendMessage(sock, chatJid, { text: 'Welcome message: ' + (gs.welcome ? 'ON' : 'OFF') }, { quoted: msg });
+        continue;
+      }
+      if (lower === '/antispam on' || lower === '/antispam off') {
+        if (!isGroup) { await safeSendMessage(sock, chatJid, { text: 'Hanya untuk grup.' }, { quoted: msg }); continue; }
+        const dev = await isDeveloper(sock, senderJid);
+        if (!dev) { await safeSendMessage(sock, chatJid, { text: 'Khusus developer.' }, { quoted: msg }); continue; }
+        const gs = getGroupSettings(chatJid);
+        gs.antispam = lower.endsWith('on');
+        await safeSendMessage(sock, chatJid, { text: 'Anti-spam: ' + (gs.antispam ? 'ON' : 'OFF') }, { quoted: msg });
+        continue;
+      }
+
+      // ---------- /pinterest (search gambar bebas) ----------
+      if (lower.startsWith('/pinterest ') || lower.startsWith('/pin ') || lower.startsWith('/ppanime ')) {
+        let q;
+        if (lower.startsWith('/pinterest ')) q = trimmed.slice(11).trim();
+        else if (lower.startsWith('/pin ')) q = trimmed.slice(5).trim();
+        else q = trimmed.slice(9).trim();
+
+        if (!q) {
+          await safeSendMessage(sock, chatJid, { text: 'Tulis: /pinterest kata kunci (contoh: /pinterest kucing lucu)' }, { quoted: msg });
+          continue;
+        }
+        try {
+          await safeSendMessage(sock, chatJid, { text: '🔍 Mencari gambar di Pinterest...' }, { quoted: msg });
+          const imgs = await searchPinterest(q, 10);
+          if (imgs.length === 0) {
+            await safeSendMessage(sock, chatJid, { text: 'Gambar tidak ditemukan, coba kata kunci lain.' }, { quoted: msg });
+            continue;
+          }
+          for (let i = 0; i < imgs.length; i++) {
+            await safeSendMessage(sock, chatJid, {
+              image: { url: imgs[i] },
+              caption: `📌 ${q} (${i + 1}/${imgs.length})`
+            });
+            await delay(800);
+          }
+        } catch (e) {
+          console.error('pinterest err:', e.message);
+          await safeSendMessage(sock, chatJid, { text: 'Gagal cari gambar: ' + e.message }, { quoted: msg });
         }
         continue;
       }
@@ -1016,14 +1531,24 @@ async function startBot() {
       }
 
       if (lower.startsWith('/sound ')) {
-        const t = trimmed.slice(7).trim();
+        let t = trimmed.slice(7).trim();
         if (!t) {
-          await safeSendMessage(sock, chatJid, { text: 'Tulis: /sound teks kamu' }, { quoted: msg });
+          await safeSendMessage(sock, chatJid, { text: 'Tulis: /sound A teks (Alya) atau /sound M teks (Masachika)' }, { quoted: msg });
+          continue;
+        }
+        let voiceId = FISH_VOICE_ID;
+        const first = t.charAt(0).toUpperCase();
+        if ((first === 'A' || first === 'M') && t.charAt(1) === ' ') {
+          voiceId = first === 'M' ? MASA_VOICE_ID : FISH_VOICE_ID;
+          t = t.slice(2).trim();
+        }
+        if (!t) {
+          await safeSendMessage(sock, chatJid, { text: 'Teks kosong' }, { quoted: msg });
           continue;
         }
         try {
           console.log('⏳ /sound: generate suara Fish Audio...');
-          const oggBuf = await fishTTS(t);
+          const oggBuf = await fishTTS(t, voiceId);
           const webpBuf = await makeTextSticker(t);
           await safeSendMessage(sock, chatJid, { sticker: webpBuf, sound: oggBuf });
           console.log('✅ /sound terkirim');
@@ -1039,6 +1564,30 @@ async function startBot() {
       if (!dev) {
         if (['/restart', '/lockchat', '/unlockchat', '/infobot'].includes(lower)) {
           await safeSendMessage(sock, chatJid, { text: 'Perintah ini khusus developer.' }, { quoted: msg });
+        }
+        continue;
+      }
+
+      if (lower === '/expired' || lower === '/cekexpired') {
+        try {
+          const info = await getExpiredInfo();
+          if (!info.ok) {
+            await safeSendMessage(sock, chatJid, { text: '❌ ' + info.message }, { quoted: msg });
+            continue;
+          }
+          let txt = `📅 *INFO VPS BOT ALYA*\n\n`;
+          if (info.startStr) txt += `🟢 Mulai aktif: ${info.startStr}\n`;
+          txt += `🔴 Expired: ${info.expiredStr}\n`;
+          if (info.diffDays > 0) {
+            txt += `⏳ Sisa: *${info.diffDays} hari* lagi\n`;
+          } else {
+            txt += `🚨 Sudah expired (${Math.abs(info.diffDays)} hari lewat)\n`;
+          }
+          txt += `⚙️ Uptime bot: ${info.uptime}\n`;
+          if (info.warning) txt += `\n${info.warning}`;
+          await safeSendMessage(sock, chatJid, { text: txt }, { quoted: msg });
+        } catch (e) {
+          await safeSendMessage(sock, chatJid, { text: 'Gagal cek expired: ' + e.message }, { quoted: msg });
         }
         continue;
       }
