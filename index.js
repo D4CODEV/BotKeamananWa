@@ -22,6 +22,7 @@ const path = require('path');
 const readline = require('readline');
 const { spawn } = require('child_process');
 const express = require('express');
+const yts = require('yt-search');
 
 // ============================================================
 // KONFIGURASI
@@ -188,6 +189,7 @@ const MENU_TEXT = `Semua menu bot keamanan:
 -/saudio (replay video nanti akan dibuat menjadi stiker dengan ukuran 1:1 dengan ada sound yang ada di dalam video)
 -/Ai (tulis disini pertanyaan dari kamu apa saja dan nanti akan dijawab oleh ai + suara Fish Audio)
 -/sound (tulis teks, nanti jadi stiker suara pakai Fish Audio)
+-/music (tulis judul lagu - artis, nanti muncul kartu Spotify + audio lagunya dari YouTube)
 
 KHUSUS DEVELOPER 
 -/Restart bot
@@ -547,6 +549,147 @@ async function makeTextSticker(text) {
 // AI (GROQ)
 // ============================================================
 
+async function downloadLaguYt(youtubeUrl) {
+  const tmpOut = path.join(__dirname, 'music_' + Date.now() + '.ogg');
+  const tmpRaw = path.join(__dirname, 'music_raw_' + Date.now() + '.m4a');
+
+  // Download audio terbaik, konversi ke Ogg Opus mono 48kHz, max 10 menit
+  await new Promise((resolve, reject) => {
+    const args = [
+      '-x', '--audio-format', 'opus',
+      '--audio-quality', '5',
+      '--postprocessor-args', '-ac 1 -ar 48000',
+      '-o', tmpRaw,
+      '--no-playlist',
+      '--quiet', '--no-warnings',
+      youtubeUrl
+    ];
+    const yt = spawn('yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    yt.stderr.on('data', d => { err += d.toString(); });
+    yt.on('close', code => {
+      if (code === 0) resolve();
+      else reject(new Error('yt-dlp gagal: ' + err.slice(-300)));
+    });
+    yt.on('error', reject);
+  });
+
+  // yt-dlp -x outputnya nama file .opus/.ogg sesuai --audio-format
+  // cari file hasil download
+  let downloaded = tmpRaw;
+  const base = tmpRaw.replace(/\.m4a$/, '');
+  const candidates = [
+    base + '.opus', base + '.ogg', base + '.m4a', base + '.webm', tmpRaw
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) { downloaded = c; break; }
+  }
+
+  if (!fs.existsSync(downloaded)) throw new Error('File audio hasil yt-dlp tidak ditemukan');
+
+  // Convert final ke ogg opus mono 48kHz, max 600 detik
+  await runFFmpegAsync([
+    '-y', '-i', downloaded,
+    '-t', '600',
+    '-vn',
+    '-c:a', 'libopus',
+    '-ac', '1', '-ar', '48000', '-b:a', '48k',
+    tmpOut
+  ], 180000);
+
+  const buf = fs.readFileSync(tmpOut);
+  try { fs.unlinkSync(tmpOut); } catch {}
+  try { if (fs.existsSync(downloaded)) fs.unlinkSync(downloaded); } catch {}
+  try { if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw); } catch {}
+
+  return buf;
+}
+
+function formatDuration(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m + ':' + String(s).padStart(2, '0');
+}
+
+async function makeMusicCard({ title, author, duration, thumbnailUrl }) {
+  const W = 1080, H = 1080;
+  const canvas = createCanvas(W, H);
+  const ctx = canvas.getContext('2d');
+
+  // Background gelap ala Spotify
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#1DB954');
+  grad.addColorStop(0.35, '#121212');
+  grad.addColorStop(1, '#000000');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Gambar cover YouTube bulat di tengah atas
+  const coverSize = 620;
+  const cx = (W - coverSize) / 2;
+  const cy = 90;
+  if (thumbnailUrl) {
+    try {
+      const img = await loadImage(thumbnailUrl);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(W / 2, cy + coverSize / 2, coverSize / 2, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(img, cx, cy, coverSize, coverSize);
+      ctx.restore();
+    } catch (e) {
+      console.log('loadImage err:', e.message);
+    }
+  }
+
+  // Judul lagu
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 56px "Noto Sans CJK SC", Roboto, sans-serif';
+  const maxTitleW = W - 140;
+  let t = title || 'Unknown';
+  while (ctx.measureText(t).width > maxTitleW && t.length > 3) {
+    t = t.slice(0, -1);
+  }
+  if (t !== title) t = t.slice(0, -1) + '…';
+  ctx.fillText(t, 70, cy + coverSize + 90);
+
+  // Artis
+  ctx.fillStyle = '#b3b3b3';
+  ctx.font = '400 42px "Noto Sans CJK SC", Roboto, sans-serif';
+  ctx.fillText((author || 'Unknown Artist').slice(0, 40), 70, cy + coverSize + 150);
+
+  // Progress bar Spotify
+  const barY = cy + coverSize + 240;
+  ctx.fillStyle = '#404040';
+  ctx.fillRect(70, barY, W - 140, 10);
+  ctx.fillStyle = '#1DB954';
+  ctx.fillRect(70, barY, (W - 140) * 0.35, 10);
+  ctx.beginPath();
+  ctx.arc(70 + (W - 140) * 0.35, barY + 5, 16, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+
+  // Durasi kiri kanan
+  ctx.fillStyle = '#b3b3b3';
+  ctx.font = '400 32px Roboto, sans-serif';
+  ctx.fillText('0:00', 70, barY + 60);
+  ctx.textAlign = 'right';
+  ctx.fillText(formatDuration(duration), W - 70, barY + 60);
+
+  // Label kecil "Spotify-like • WA Music Bot"
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#1DB954';
+  ctx.font = 'bold 28px Roboto, sans-serif';
+  ctx.fillText('♫ Bot Alya Music', 70, 70);
+
+  const png = canvas.toBuffer('image/png');
+  const webp = await sharp(png).webp({ quality: 90 }).toBuffer();
+  return webp;
+}
+
 async function callAI(question) {
   let lastErr = null;
   for (const model of GROQ_MODELS) {
@@ -757,6 +900,54 @@ async function startBot() {
         } catch (e) {
           console.error('bratv err:', e.message);
           await safeSendMessage(sock, chatJid, { text: 'Gagal bratv: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      if (lower.startsWith('/music ')) {
+        const query = trimmed.slice(7).trim();
+        if (!query) {
+          await safeSendMessage(sock, chatJid, { text: 'Tulis: /music judul lagu - artis' }, { quoted: msg });
+          continue;
+        }
+        try {
+          await safeSendMessage(sock, chatJid, { text: '🎵 Mencari lagu...' }, { quoted: msg });
+
+          const r = await yts(query);
+          const video = r.videos && r.videos[0];
+          if (!video) throw new Error('Lagu tidak ditemukan');
+
+          console.log('🎵 /music cari:', video.title, '|', video.url);
+
+          await safeSendMessage(sock, chatJid, { text: '⏳ Mengunduh & membuat kartu Spotify...' }, { quoted: msg });
+
+          // Download audio
+          const audioBuf = await downloadLaguYt(video.url);
+
+          // Bikin kartu Spotify
+          const cardWebp = await makeMusicCard({
+            title: video.title,
+            author: video.author?.name || 'Unknown Artist',
+            duration: video.seconds || 0,
+            thumbnailUrl: video.thumbnail
+          });
+
+          await safeSendMessage(sock, chatJid, { text: '⏳ Mengirim...' }, { quoted: msg });
+
+          // Kirim kartu gambar
+          await safeSendMessage(sock, chatJid, { image: cardWebp, mimetype: 'image/webp' }, { quoted: msg });
+
+          // Kirim audio
+          await safeSendMessage(sock, chatJid, {
+            audio: audioBuf,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: false
+          });
+
+          console.log('✅ /music terkirim');
+        } catch (e) {
+          console.error('music err:', e.message);
+          await safeSendMessage(sock, chatJid, { text: 'Gagal /music: ' + e.message }, { quoted: msg });
         }
         continue;
       }
