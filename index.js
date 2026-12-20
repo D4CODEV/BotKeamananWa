@@ -1,3 +1,5 @@
+const net = require('net');
+net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
 require('dotenv').config();
 // ============================================================
 // BOT KEAMANAN WHATSAPP - index.js (REVISI FINAL v17)
@@ -257,21 +259,28 @@ async function isDeveloper(sock, senderJid) {
 async function isBotAdmin(sock, groupJid) {
   try {
     const metadata = await sock.groupMetadata(groupJid);
-    const botId = sock.user.id; // 628xxx:7@s.whatsapp.net
+    const botId = sock.user.id; // 628xxx:11@s.whatsapp.net
     const botPn = botId.split(':')[0].split('@')[0];
+    const botLidFull = sock.user.lid || ''; // 2169713479932:11@lid
+    const botLidNum = botLidFull.split(':')[0].split('@')[0];
 
     const p = metadata.participants.find((x) => {
       const xId = x.id || '';
+      const xLid = x.lid || '';
       const xNum = xId.split(':')[0].split('@')[0];
-      return xId === botId || xNum === botPn;
+      const xLidNum = xLid.split(':')[0].split('@')[0];
+      return (
+        xId === botId ||
+        xNum === botPn ||
+        (botLidFull && xId === botLidFull) ||
+        (botLidNum && xLidNum === botLidNum) ||
+        (botLidNum && xNum === botLidNum)
+      );
     });
 
-    if (!p) {
-      console.log('⚠️ Bot tidak ditemukan di daftar participant grup');
-      return false;
-    }
-    console.log('🔍 Bot participant:', p.id, '| admin:', p.admin);
-    return p.admin === 'admin' || p.admin === 'superadmin' || p.isAdmin === true;
+    console.log('🔍 Bot PN:', botPn, '| LID:', botLidNum, '| Match:', p?.id, '| lid:', p?.lid, '| admin:', p?.admin);
+    if (!p) return false;
+    return p.admin === 'admin' || p.admin === 'superadmin';
   } catch (e) {
     console.error('isBotAdmin err:', e.message);
     return false;
@@ -590,15 +599,17 @@ async function downloadLaguYt(youtubeUrl) {
   await new Promise((resolve, reject) => {
     const args = [
       '--js-runtimes', 'node',
-      '-x', '--audio-format', 'opus',
+      '-f', 'bestaudio/bestaudio*', '-x', '--audio-format', 'opus', '--audio-quality', '5',
       '--audio-quality', '5',
       '--postprocessor-args', '-ac 1 -ar 48000',
       '-o', tmpBase + '.%(ext)s',
-      '--no-playlist',
+      '--no-playlist', '--js-runtimes', 'node',
+      '--cookies', path.join(__dirname, 'cookies.txt'),
+      '--extractor-args', 'youtube:player_client=mweb,tv,web_safari',
       '--quiet', '--no-warnings',
       youtubeUrl
     ];
-    const yt = spawn('yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const yt = spawn('/usr/local/bin/yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, PATH: '/usr/local/bin:/usr/bin:/bin:' + (process.env.PATH || '') } });
     let err = '';
     yt.stderr.on('data', d => { err += d.toString(); });
     yt.on('close', code => {
@@ -833,14 +844,16 @@ async function downloadVideoFromYt(youtubeUrl, startSec = 0, maxSec = 35) {
   await new Promise((resolve, reject) => {
     const args = [
       '--js-runtimes', 'node',
-      '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best',
+      '-f', 'bestvideo[height<=480]+bestaudio/best[height<=480]/bestaudio/best',
       '--merge-output-format', 'mp4',
       '-o', tmpOut,
-      '--no-playlist',
+      '--no-playlist', '--js-runtimes', 'node',
+      '--cookies', path.join(__dirname, 'cookies.txt'),
+      '--extractor-args', 'youtube:player_client=mweb,tv,web_safari',
       '--quiet', '--no-warnings',
       youtubeUrl
     ];
-    const yt = spawn('yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const yt = spawn('/usr/local/bin/yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, PATH: '/usr/local/bin:/usr/bin:/bin:' + (process.env.PATH || '') } });
     let err = '';
     yt.stderr.on('data', d => { err += d.toString(); });
     yt.on('close', code => {
@@ -919,7 +932,7 @@ async function makeAudioStickerFromThumb(thumbUrl, oggBuf) {
 
 async function searchPinterest(query, limit = 10) {
   return new Promise((resolve, reject) => {
-    const py = spawn('python', [path.join(__dirname, 'pin_search.py'), query, String(limit)], {
+    const py = spawn('python3', [path.join(__dirname, 'pin_search.py'), query, String(limit)], {
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let out = '';
@@ -1112,7 +1125,8 @@ async function startBot() {
       const gs = getGroupSettings(id);
       if (action === 'add' && gs.welcome) {
         for (const p of participants) {
-          const num = p.split('@')[0];
+          const pId = typeof p === 'string' ? p : (p.id || p.phoneNumber || '');
+          const num = pId.split('@')[0];
           await safeSendMessage(sock, id, { text: `👋 Selamat datang @${num}! Semoga betah di grup.` });
         }
       }
