@@ -106,6 +106,7 @@ app.post('/pair', async (req, res) => {
 });
 
 app.use('/site', express.static(path.join(__dirname, 'public')));
+
 app.listen(RENDER_PORT, () => {
   console.log('🌐 Web server jalan di port', RENDER_PORT);
 });
@@ -1167,19 +1168,29 @@ async function downloadMp3(url) {
 async function downloadMp4(url) {
   const stamp = Date.now();
   const tmpOut = path.join(__dirname, 'mp4_' + stamp + '.mp4');
+  const tmpOutLow = path.join(__dirname, 'mp4_low_' + stamp + '.mp4');
 
-  await new Promise((resolve, reject) => {
+  // Prioritas kualitas: 2160p → 1440p → 1080p → 720p → 480p → best
+  const isYt = /youtube\.com|youtu\.be/i.test(url);
+  const isTikTok = /tiktok\.com|vt\.tiktok/i.test(url);
+
+  // Selector HD
+  const hdSelector = 'bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1440][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best';
+
+  // Selector fallback (kalau file > 16 MB)
+  const lowSelector = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best';
+
+  const runYtDlp = (selector, outputPath) => new Promise((resolve, reject) => {
     const args = [
       '--js-runtimes', 'node',
-      '-f', 'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+      '-f', selector,
       '--merge-output-format', 'mp4',
-      '-o', tmpOut,
+      '-o', outputPath,
       '--no-playlist',
-      '--quiet', '--no-warnings'
+      '--quiet', '--no-warnings',
+      '--no-part'
     ];
-    if (/youtube\.com|youtu\.be/i.test(url)) {
-      args.push('--cookies', path.join(__dirname, 'cookies.txt'));
-    }
+    if (isYt) args.push('--cookies', path.join(__dirname, 'cookies.txt'));
     args.push(url);
 
     const yt = spawn('/usr/local/bin/yt-dlp', args, {
@@ -1195,177 +1206,45 @@ async function downloadMp4(url) {
     yt.on('error', reject);
   });
 
-  if (!fs.existsSync(tmpOut)) throw new Error('File video gak ditemukan');
-  const buf = fs.readFileSync(tmpOut);
-  try { fs.unlinkSync(tmpOut); } catch {}
+  // Coba HD dulu
+  try {
+    await runYtDlp(hdSelector, tmpOut);
+  } catch (e) {
+    console.log('HD gagal, coba lower:', e.message);
+    await runYtDlp(lowSelector, tmpOut);
+  }
+
+  if (!fs.existsSync(tmpOut)) {
+    throw new Error('File video gak ditemukan');
+  }
+
+  // Cek ukuran — kalau > 16 MB (limit WA), re-encode / turunin kualitas
+  const LIMIT = 16 * 1024 * 1024;
+  let filePath = tmpOut;
+  let size = fs.statSync(tmpOut).size;
+
+  if (size > LIMIT) {
+    console.log(`File ${(size/1024/1024).toFixed(1)} MB > 16 MB, kompres...`);
+    await runFFmpegAsync([
+      '-y', '-i', tmpOut,
+      '-c:v', 'libx264', '-preset', 'fast', '-crf', '28',
+      '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', '+faststart',
+      tmpOutLow
+    ], 120000);
+    if (fs.existsSync(tmpOutLow)) {
+      fs.unlinkSync(tmpOut);
+      filePath = tmpOutLow;
+      size = fs.statSync(tmpOutLow).size;
+      console.log(`Hasil kompres: ${(size/1024/1024).toFixed(1)} MB`);
+    }
+  }
+
+  const buf = fs.readFileSync(filePath);
+  try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch {}
+  try { if (fs.existsSync(tmpOutLow)) fs.unlinkSync(tmpOutLow); } catch {}
 
   return buf;
-}
-
-async function generateWebsite(prompt) {
-  const sys = `Kamu adalah senior frontend developer. Buat SATU file HTML lengkap (HTML+CSS+JS inline) berdasarkan permintaan user.
-
-Aturan WAJIB:
-- Output HANYA kode HTML, tanpa penjelasan, tanpa markdown block.
-- Gunakan <!DOCTYPE html><html><head>...<body>...
-- CSS dan JS ditaruh inline di dalam file (tag <style> dan <script>).
-- Desain MODERN, clean, tidak "AI slop": hindari gradient norak, hindari emoji berlebihan, hindari font template.
-- Gunakan font system (system-ui, -apple-system, Segoe UI, Roboto).
-- Responsive (mobile-first), accessible (aria-label, alt text).
-- Kode harus beneran FUNGSIONAL, bukan placeholder.
-- Kalau game: implement aturan game lengkap + AI lawan (minimax/simple heuristic).
-- Kalau tools: implement logika lengkap.
-- Jangan pakai library eksternal kecuali CDN populer yang stabil (misal cdn.jsdelivr.net).
-- Output harus bisa langsung dibuka di browser tanpa error.`;
-
-  const res = await fetch(GROQ_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${GROQ_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: 'openai/gpt-oss-120b',
-      messages: [
-        { role: 'system', content: sys },
-        { role: 'user', content: 'Buatkan: ' + prompt }
-      ],
-      temperature: 0.4,
-      max_tokens: 8000,
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`AI API ${res.status}: ${errText.slice(0, 300)}`);
-  }
-  const data = await res.json();
-  let code = data.choices?.[0]?.message?.content || '';
-  if (!code) throw new Error('AI tidak mengembalikan kode');
-
-  // Bersihin markdown block kalau ada
-  code = code.replace(/^```html\s*/i, '').replace(/^```\s*/, '').replace(/\s*```$/, '');
-  if (!code.toLowerCase().includes('<html')) {
-    code = '<!DOCTYPE html>\n<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + prompt + '</title></head><body>' + code + '</body></html>';
-  }
-
-  return code;
-}
-
-// ============ CHESS BOARD RENDER ============
-// ============ TIC-TAC-TOE RENDER ============
-// ============ FITUR VIRAL ============
-function cmdShip(a, b) {
-  const s = (a + b).toLowerCase();
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 100;
-  return h;
-}
-
-async function cmdCrypto(coin) {
-  const map = {
-    btc: 'bitcoin', eth: 'ethereum', bnb: 'binancecoin', sol: 'solana',
-    xrp: 'ripple', doge: 'dogecoin', ada: 'cardano', dot: 'polkadot',
-    matic: 'matic-network', trx: 'tron', ltc: 'litecoin', shib: 'shiba-inu',
-    avax: 'avalanche-2', link: 'chainlink', atom: 'cosmos'
-  };
-  const id = map[coin.toLowerCase()] || coin.toLowerCase();
-  const res = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd,idr&include_24hr_change=true`);
-  if (!res.ok) throw new Error('Coin tidak ditemukan');
-  const data = await res.json();
-  const d = data[id];
-  if (!d) throw new Error('Coin tidak ditemukan');
-  return { id, usd: d.usd, idr: d.idr, change24h: d.usd_24h_change };
-}
-
-async function cmdSsweb(url) {
-  const encoded = encodeURIComponent(url);
-  const apiUrl = `https://image.thum.io/get/width/1080/crop/1350/${encoded}`;
-  const res = await fetch(apiUrl);
-  if (!res.ok) throw new Error('Gagal screenshot');
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
-}
-
-const TEBAK_BANK = [
-  { q: 'Buah apa yang gak pernah busuk?', a: 'buah bibir' },
-  { q: 'Hewan apa yang paling panjang?', a: 'ular' },
-  { q: 'Apa yang naik tapi gak pernah turun?', a: 'umur' },
-  { q: 'Apa yang bisa pecah tanpa disentuh?', a: 'janji' },
-  { q: 'Makin banyak diambil, makin besar. Apa itu?', a: 'lubang' },
-  { q: 'Apa yang ada di tengah laut?', a: 'huruf t' },
-  { q: 'Ayam apa yang gede banget?', a: 'ayam kampung' },
-  { q: 'Bapak siapa yang gak pernah pulang?', a: 'bapakmu' },
-  { q: 'Apa yang dimakan tapi gak kenyang?', a: 'api' },
-  { q: 'Apa yang bisa terbang tapi bukan burung?', a: 'waktu' }
-];
-
-const TRUTH_BANK = [
-  'Apa hal paling memalukan yang pernah kamu lakuin?',
-  'Siapa orang yang paling kamu benci di grup ini?',
-  'Pernah bohong ke orang tua? Ceritain!',
-  'Apa rahasia yang belum pernah kamu ceritain ke siapa pun?',
-  'Siapa crush kamu di grup ini?',
-  'Apa hal yang paling kamu sesali?',
-  'Pernah nangis karena hal sepele? Apa?'
-];
-
-const DARE_BANK = [
-  'Kirim voice note nyanyi 10 detik!',
-  'Tag semua member grup dan bilang "aku keren"!',
-  'Ganti nama WA jadi "Aku Bot Alya" selama 10 menit!',
-  'Kirim screenshot chat terakhir ke grup!',
-  'Buat status WA "Aku kalah dare" selama 1 jam!',
-  'Kirim foto selfie tanpa filter ke grup!'
-];
-
-const tebakStates = new Map();
-
-const afkUsers = new Map();
-const groupWarns = new Map();
-const QUOTES_BANK = {
-  sad: ['Kadang yang paling sakit bukan kehilangan, tapi sadar kamu gak pernah dimiliki.', 'Aku pura-pura kuat di depan orang banyak, padahal di belakang sering nangis sendiri.', 'Lelah itu bukan karena banyak kerjaan, tapi banyak rasa yang dipendam sendiri.'],
-  semangat: ['Kamu gak harus hebat hari ini, cukup terus berjalan walau pelan.', 'Gagal itu bukan akhir, itu cuma cara semesta bilang coba lagi.', 'Kamu lebih kuat dari yang kamu kira, dan lebih berharga dari yang kamu rasakan.'],
-  cinta: ['Cinta bukan soal siapa yang duluan sayang, tapi siapa yang bertahan saat semua udah gak mudah.', 'Cinta yang tulus itu tenang, bukan yang bikin kamu overthinking tiap malam.', 'Kalau dia benar-benar milikmu, dia akan kembali tanpa harus kamu paksa.'],
-  life: ['Hidup itu bukan soal nunggu badai lewat, tapi belajar nari di tengah hujan.', 'Kadang yang kita takutkan itu cuma bayangan, bukan kenyataan.', 'Semua yang terjadi punya alasan, meski belum kelihatan sekarang.']
-};
-
-const autoMessageState = new Map(); // chatJid -> { active, topic, timer }
-const AUTO_MSG_INTERVAL = 10 * 60 * 1000; // 10 menit
-
-async function scheduleAutoMessage(sock, chatJid) {
-  const state = autoMessageState.get(chatJid);
-  if (!state || !state.active) return;
-
-  if (state.timer) clearInterval(state.timer);
-
-  state.timer = setInterval(async () => {
-    const st = autoMessageState.get(chatJid);
-    if (!st || !st.active) {
-      if (st?.timer) clearInterval(st.timer);
-      return;
-    }
-
-    try {
-      const topic = st.topic || 'kabar kamu hari ini';
-      const prompt = `Kamu Alya, teman curhat yang hangat. Kirim pesan singkat 1-2 kalimat buat nyapa user dengan topik: "${topic}". Jangan formal, kayak teman dekat. Maksimal 25 kata.`;
-      const msgText = await callAI(prompt);
-      const cleanMsg = msgText.replace(/^["']|["']$/g, '').trim();
-
-      await sock.sendMessage(chatJid, { text: cleanMsg });
-
-      // Update topik dari jawaban AI (biar nyambung)
-      const topicPrompt = `Ringkas topik pembicaraan ini jadi 1 frasa pendek (maks 8 kata): ${cleanMsg}`;
-      const newTopic = await callAI(topicPrompt);
-      st.topic = newTopic.replace(/^["']|["']$/g, '').trim();
-
-      console.log('📩 Auto-message terkirim ke', chatJid, ':', cleanMsg);
-    } catch (e) {
-      console.error('automessage err:', e.message);
-    }
-  }, AUTO_MSG_INTERVAL);
-
-  autoMessageState.set(chatJid, state);
 }
 
 async function callAI(question) {
@@ -1550,21 +1429,8 @@ async function startBot() {
         '';
       const trimmed = text.trim();
       const lower = trimmed.toLowerCase();
-
       console.log('PESAN MASUK:', trimmed);
 
-      // Update topik Auto-message kalau aktif & bukan command
-      if (autoMessageState.has(chatJid) && autoMessageState.get(chatJid).active && !trimmed.startsWith('/') && trimmed.length > 5) {
-        const amState = autoMessageState.get(chatJid);
-        if (trimmed.length > 20) {
-          try {
-            const newTopic = await callAI('Ringkas jadi topik pendek (maks 8 kata): ' + trimmed);
-            amState.topic = newTopic.replace(/^["']|["']$/g, '').trim();
-          } catch {}
-        } else {
-          amState.topic = trimmed;
-        }
-      }
 
       if (lower === '/menu') {
         const menuPath = path.join(__dirname, 'AlyaCantik.jpg');
@@ -2009,7 +1875,7 @@ async function startBot() {
           await safeSendMessage(sock, chatJid, {
             video: buf,
             mimetype: 'video/mp4',
-            caption: '🎬 Video selesai diunduh'
+            caption: `🎬 Video selesai diunduh\n📦 Ukuran: ${(buf.length / 1024 / 1024).toFixed(2)} MB`
           }, { quoted: msg });
           console.log('✅ /mp4 terkirim');
         } catch (e) {
@@ -2414,42 +2280,67 @@ async function startBot() {
         continue;
       }
 
-      // ---------- /Automessage (auto chat) ----------
-      if (lower === '/automessage on') {
-        if (isGroup) {
-          await safeSendMessage(sock, chatJid, { text: 'Auto-message cuma bisa di chat pribadi (bukan grup).' }, { quoted: msg });
+      // ---------- /term (Linux terminal) ----------
+      if (lower.startsWith('/term ')) {
+        const dev = await isDeveloper(sock, senderJid);
+        if (!dev) { await safeSendMessage(sock, chatJid, { text: '❌ /term khusus developer.' }, { quoted: msg }); continue; }
+        let cmd = trimmed.slice(6).trim();
+        if (TERM_PRESETS[cmd.toLowerCase()]) {
+          cmd = TERM_PRESETS[cmd.toLowerCase()];
+        }
+        if (!cmd) {
+          await safeSendMessage(sock, chatJid, {
+            text: '🖥️ *TERMINAL LINUX*\n\nTulis: /term <command> atau shortcut:\n\n*SHORTCUT:*\n• /term info — uptime + disk + RAM + OS\n• /term top — proses + PM2\n• /term os — info OS\n• /term who — user + host + waktu\n• /term net — info jaringan\n• /term disk — disk usage\n• /term mem — memori\n• /term cpu — info CPU\n• /term bot — PM2 + log bot\n• /term all — semua ringkasan\n\n*MANUAL:*\n• /term ls -la\n• /term uptime\n• /term uname -a'
+          }, { quoted: msg });
           continue;
         }
-        const current = autoMessageState.get(chatJid) || {};
+        try {
+          await safeSendMessage(sock, chatJid, { text: '💻 Menjalankan command...' }, { quoted: msg });
+          const result = await runTerminalCommand(cmd);
+          const cardBuf = await renderTerminalCard(cmd, result);
+          await safeSendMessage(sock, chatJid, {
+            image: cardBuf,
+            caption: `> root@bot-alya:~# ${cmd}\n> EXIT: ${result.code} | ${result.time}s`
+          }, { quoted: msg });
+          console.log('✅ /term terkirim:', cmd);
+        } catch (e) {
+          console.error('term err:', e.message);
+          await safeSendMessage(sock, chatJid, { text: 'Gagal /term: ' + e.message }, { quoted: msg });
+        }
+        continue;
+      }
+
+      // ---------- /Talktoalya (mode ngobrol sama Alya) ----------
+      if (lower === '/talktoalya on') {
+        const current = talkAlyaState.get(chatJid) || { active: false, history: [] };
         current.active = true;
-        current.topic = current.topic || 'kabar kamu hari ini';
-        autoMessageState.set(chatJid, current);
-        scheduleAutoMessage(sock, chatJid);
+        current.history = [];
+        talkAlyaState.set(chatJid, current);
         await safeSendMessage(sock, chatJid, {
-          text: `✅ Auto-message ON. Bot bakal kirim pesan tiap ${AUTO_MSG_INTERVAL / 60000} menit dengan topik terakhir.\n\nKetik /automessage off buat matikan.`
+          text: '💬 *Mode ngobrol sama Alya AKTIF*\n\nSekarang kirim pesan biasa (bukan command) — Alya bakal jawab dengan gaya tsundere khasnya.\n\nKetik /talktoalya off buat matiin.'
         }, { quoted: msg });
         continue;
       }
 
-      if (lower === '/automessage off') {
-        const st = autoMessageState.get(chatJid);
+      if (lower === '/talktoalya off') {
+        const st = talkAlyaState.get(chatJid);
         if (st) {
           st.active = false;
-          if (st.timer) clearInterval(st.timer);
-          autoMessageState.delete(chatJid);
+          talkAlyaState.delete(chatJid);
         }
-        await safeSendMessage(sock, chatJid, { text: '✅ Auto-message OFF.' }, { quoted: msg });
+        await safeSendMessage(sock, chatJid, { text: '✅ Mode ngobrol sama Alya dimatiin.' }, { quoted: msg });
         continue;
       }
 
-      if (lower === '/automessage status') {
-        const st = autoMessageState.get(chatJid);
-        if (!st || !st.active) {
-          await safeSendMessage(sock, chatJid, { text: 'Auto-message: OFF' }, { quoted: msg });
-        } else {
-          await safeSendMessage(sock, chatJid, {
-            text: `Auto-message: ON\nTopik: ${st.topic}\nInterval: ${AUTO_MSG_INTERVAL / 60000} menit`
-          }, { quoted: msg });
+      // Cek mode talktoalya aktif + bukan command
+      if (talkAlyaState.has(chatJid) && talkAlyaState.get(chatJid).active && !trimmed.startsWith('/') && trimmed.length > 0) {
+        try {
+          const reply = await talkToAlya(chatJid, trimmed);
+          await safeSendMessage(sock, chatJid, { text: reply }, { quoted: msg });
+          console.log('✅ /talktoalya reply terkirim');
+        } catch (e) {
+          console.error('talktoalya err:', e.message);
+          await safeSendMessage(sock, chatJid, { text: 'Alya lagi gak bisa jawab: ' + e.message }, { quoted: msg });
         }
         continue;
       }
